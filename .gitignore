@@ -1,3 +1,7 @@
 /data/raw/
 /.venv/
 __pycache__/
+
+*.md
+!/AGENTS.md
+!/PROJECT.md
