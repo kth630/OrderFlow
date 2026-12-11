@@ -12,11 +12,18 @@ from time import time_ns
 TRADE_CLOSE_GRACE_MS = 200
 
 
-def print_messages(label: str, messages: Queue[str | None], output_lock: Lock) -> int:
+def consume_quote_messages(messages: Queue[str | None], output_lock: Lock) -> int:
     count = 0
     while (message := messages.get()) is not None:
-        #with output_lock:
-           # print(f"[{label}] {message}", flush=True)
+        quote = loads(message)["data"]
+        timestamp_ms = quote["T"]
+        bid_size = float(quote["B"])
+        ask_size = float(quote["A"])
+        total_size = bid_size + ask_size
+        imbalance = float("nan") if total_size == 0 else (bid_size - ask_size) / total_size
+
+        with output_lock:
+            print(f"[호가 불균형] {timestamp_ms} {imbalance:.6f}", flush=True)
         count += 1
     return count
 
@@ -98,7 +105,7 @@ def consume_calculation_messages(calc_queue: ProcessQueue[tuple[str, str] | None
         trade_consumer = executor.submit(
             consume_trade_messages, trade_messages, close_trade_second
         )
-        quote_printer = executor.submit(print_messages, "호가", quote_messages, output_lock)
+        quote_consumer = executor.submit(consume_quote_messages, quote_messages, output_lock)
         try:
             while (item := calc_queue.get()) is not None:
                 kind, message = item
@@ -108,6 +115,6 @@ def consume_calculation_messages(calc_queue: ProcessQueue[tuple[str, str] | None
             quote_messages.put_nowait(None)
 
         trade_count = trade_consumer.result()
-        quote_count = quote_printer.result()
+        quote_count = quote_consumer.result()
 
     print(f"계산 프로세스 수신 완료 (체결 {trade_count}건, 호가 {quote_count}건)", flush=True)
