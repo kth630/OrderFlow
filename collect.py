@@ -1,5 +1,7 @@
 import asyncio
 from datetime import UTC, datetime
+from multiprocessing import get_context
+from multiprocessing.queues import Queue as ProcessQueue
 from pathlib import Path
 from queue import Empty, Queue
 from time import monotonic
@@ -7,16 +9,25 @@ from typing import cast
 
 from websockets.asyncio.client import connect
 
+from calculate import consume_calculation_messages
+
 
 BASE_URL = "wss://fstream.binance.com"
 RAW_DIR = Path(__file__).resolve().parent / "data" / "raw"
 FLUSH_INTERVAL = 1.0
 
 
-async def receive(url: str, kind: str, messages: Queue[tuple[str, str] | None]) -> None:
+async def receive(
+    url: str,
+    kind: str,
+    save_queue: Queue[tuple[str, str] | None],
+    calc_queue: ProcessQueue[tuple[str, str] | None],
+) -> None:
     async with connect(url) as websocket:
         async for message in websocket:
-            messages.put_nowait((kind, cast(str, message)))
+            item = (kind, cast(str, message))
+            save_queue.put_nowait(item)
+            calc_queue.put_nowait(item)
 
 
 def write_messages(messages: Queue[tuple[str, str] | None]) -> None:
@@ -47,25 +58,47 @@ def write_messages(messages: Queue[tuple[str, str] | None]) -> None:
                 next_flush = now + FLUSH_INTERVAL
 
 
-async def main():
+async def main() -> None:
     trade_url = f"{BASE_URL}/market/stream?streams=btcusdt@aggTrade"
     quote_url = f"{BASE_URL}/public/stream?streams=btcusdt@bookTicker"
-    messages = Queue()
-    writer = asyncio.get_running_loop().run_in_executor(None, write_messages, messages) # 쓰기 스레드 생성
+    save_queue = Queue()
+    context = get_context("spawn")
+    calc_queue = context.Queue()
+    calculator = context.Process(target=consume_calculation_messages, args=(calc_queue,))
+    calculator.start()
+    calculator_done = asyncio.create_task(asyncio.to_thread(calculator.join))
+
+    writer = asyncio.get_running_loop().run_in_executor(None, write_messages, save_queue)
     receivers = (
-        asyncio.create_task(receive(trade_url, "trades", messages)),
-        asyncio.create_task(receive(quote_url, "quotes", messages)),
+        asyncio.create_task(receive(trade_url, "trades", save_queue, calc_queue)),
+        asyncio.create_task(receive(quote_url, "quotes", save_queue, calc_queue)),
     )
     receiving = asyncio.gather(*receivers)
 
     try:
-        await asyncio.wait((receiving, writer), return_when=asyncio.FIRST_COMPLETED) #receiving, writing둘중 하나가 멈출때까지 main 대기
-    finally: # 수신을 먼저 중단하고, 큐에 남아 있는 데이터를 모두 저장한 뒤 저장 작업을 종료
+        await asyncio.wait((receiving, writer, calculator_done), return_when=asyncio.FIRST_COMPLETED)
+    finally:
         for receiver in receivers:
             receiver.cancel()
         await asyncio.gather(receiving, *receivers, return_exceptions=True)
-        messages.put_nowait(None)
+
+        save_queue.put_nowait(None)
+        calculator_running = calculator.is_alive()
+        if calculator_running:
+            calc_queue.put_nowait(None)
+
+        await calculator_done
+        exit_code = calculator.exitcode
+        calculator_failed = not calculator_running or exit_code != 0
+        if calculator_failed:
+            calc_queue.cancel_join_thread()
+        calc_queue.close()
+        calc_queue.join_thread()
+        calculator.close()
         await writer
+
+        if calculator_failed:
+            raise RuntimeError(f"계산 프로세스가 비정상 종료됐습니다 (종료 코드 {exit_code}).")
 
     receiving.result()
 
