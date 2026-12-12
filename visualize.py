@@ -1,7 +1,7 @@
 from collections import deque
+from collections.abc import Callable
 from datetime import UTC, datetime
 from math import isfinite
-from multiprocessing.process import BaseProcess
 from multiprocessing.queues import Queue as ProcessQueue
 from multiprocessing.synchronize import Event
 from pathlib import Path
@@ -40,13 +40,15 @@ class Dashboard(QMainWindow):
     def __init__(
         self,
         results: ProcessQueue[IndicatorResult],
-        collector: BaseProcess,
+        poll_workers: Callable[[], int | None],
         stop_requested: Event,
         log_path: Path,
     ) -> None:
         super().__init__()
         self.results = results
-        self.collector = collector
+        self.poll_workers = poll_workers
+        self.finished = False
+        self.close_requested = False
         self.stop_requested = stop_requested
         self.log_path = log_path
         self.histories: dict[str, deque[IndicatorResult]] = {"trades": deque(), "quotes": deque()}
@@ -147,16 +149,17 @@ class Dashboard(QMainWindow):
 
     @Slot()
     def request_stop(self) -> None:
-        if not self.collector.is_alive():
+        if self.finished:
             self.close()
             return
+        self.close_requested = True
         self.stop_requested.set()
         self.exit_button.setEnabled(False)
         self.exit_button.setText("Exiting...")
         self.status.setText("Finishing writes and calculations...")
 
     def closeEvent(self, event: QCloseEvent) -> None:
-        if self.collector.is_alive():
+        if not self.finished:
             self.request_stop()
             event.ignore()
         else:
@@ -164,7 +167,7 @@ class Dashboard(QMainWindow):
 
     @Slot()
     def refresh(self) -> None:
-        collector_done = not self.collector.is_alive()
+        exit_code = self.poll_workers()
         deadline = monotonic() + 0.025
         drained = False
         while monotonic() < deadline:
@@ -189,14 +192,15 @@ class Dashboard(QMainWindow):
             )
             update_calculations(self.tables[kind], visible[-RECENT_ROWS:][::-1])
 
-        if collector_done and drained:
+        if exit_code is not None and drained:
+            self.finished = True
             self.timer.stop()
-            if self.stop_requested.is_set():
+            if self.close_requested:
                 self.close()
-            elif self.collector.exitcode == 0:
+            elif exit_code == 0:
                 self.status.setText("Collection stopped")
             else:
-                self.status.setText(f"Collection error. See {self.log_path}")
+                self.status.setText(f"Collection or calculation error. See {self.log_path}")
         elif not self.stop_requested.is_set() and any(self.histories.values()):
             self.status.setText("Live | Last 60s | UTC")
 
