@@ -2,6 +2,7 @@ import asyncio
 from datetime import UTC, datetime
 from multiprocessing import get_context
 from multiprocessing.queues import Queue as ProcessQueue
+from multiprocessing.synchronize import Event
 from pathlib import Path
 from queue import Empty, Queue
 from time import monotonic
@@ -9,7 +10,7 @@ from typing import cast
 
 from websockets.asyncio.client import connect
 
-from calculate import consume_calculation_messages
+from calculate import IndicatorResult, consume_calculation_messages
 
 
 BASE_URL = "wss://fstream.binance.com"
@@ -58,13 +59,25 @@ def write_messages(messages: Queue[tuple[str, str] | None]) -> None:
                 next_flush = now + FLUSH_INTERVAL
 
 
-async def main() -> None:
+async def wait_for_stop(stop_requested: Event) -> None:
+    while not stop_requested.is_set():
+        await asyncio.sleep(0.1)
+
+
+async def main(
+    *,
+    results: ProcessQueue[IndicatorResult] | None = None,
+    stop_requested: Event | None = None,
+    dashboard_log: Path | None = None,
+) -> None:
     trade_url = f"{BASE_URL}/market/stream?streams=btcusdt@aggTrade"
     quote_url = f"{BASE_URL}/public/stream?streams=btcusdt@bookTicker"
     save_queue = Queue()
     context = get_context("spawn")
     calc_queue = context.Queue()
-    calculator = context.Process(target=consume_calculation_messages, args=(calc_queue,))
+    calculator = context.Process(
+        target=consume_calculation_messages, args=(calc_queue, results, dashboard_log)
+    )
     calculator.start()
     calculator_done = asyncio.create_task(asyncio.to_thread(calculator.join))
 
@@ -74,13 +87,25 @@ async def main() -> None:
         asyncio.create_task(receive(quote_url, "quotes", save_queue, calc_queue)),
     )
     receiving = asyncio.gather(*receivers)
+    watched = [receiving, writer, calculator_done]
+    stop_waiter = None
+    if stop_requested is not None:
+        stop_waiter = asyncio.create_task(wait_for_stop(stop_requested))
+        watched.append(stop_waiter)
 
     try:
-        await asyncio.wait((receiving, writer, calculator_done), return_when=asyncio.FIRST_COMPLETED)
+        await asyncio.wait(watched, return_when=asyncio.FIRST_COMPLETED)
+        if receiving.done():
+            receiving.result()
     finally:
+        if stop_waiter is not None:
+            stop_waiter.cancel()
         for receiver in receivers:
             receiver.cancel()
-        await asyncio.gather(receiving, *receivers, return_exceptions=True)
+        pending = [receiving, *receivers]
+        if stop_waiter is not None:
+            pending.append(stop_waiter)
+        await asyncio.gather(*pending, return_exceptions=True)
 
         save_queue.put_nowait(None)
         calculator_running = calculator.is_alive()
@@ -99,8 +124,6 @@ async def main() -> None:
 
         if calculator_failed:
             raise RuntimeError(f"계산 프로세스가 비정상 종료됐습니다 (종료 코드 {exit_code}).")
-
-    receiving.result()
 
 
 if __name__ == "__main__":

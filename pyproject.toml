@@ -2,4 +2,4 @@
 name = "orderflow"
 version = "0.1.0"
 requires-python = ">=3.13"
-dependencies = ["websockets>=17.4"]
+dependencies = ["PySide6>=6.8", "pyqtgraph>=0.14", "websockets>=17.4"]

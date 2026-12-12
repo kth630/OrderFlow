@@ -2,17 +2,32 @@ from collections import deque
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from json import loads
+from logging import INFO, basicConfig, getLogger
 from multiprocessing.queues import Queue as ProcessQueue
+from pathlib import Path
 from queue import Empty, Queue
 from signal import SIG_IGN, SIGINT, signal
 from threading import Lock
 from time import time_ns
+from typing import NamedTuple
 
 
 TRADE_CLOSE_GRACE_MS = 200
 
 
-def consume_quote_messages(messages: Queue[str | None], output_lock: Lock) -> int:
+class IndicatorResult(NamedTuple):
+    kind: str
+    timestamp_ms: int
+    buy: float
+    sell: float
+    imbalance: float
+
+
+def consume_quote_messages(
+    messages: Queue[str | None],
+    output_lock: Lock,
+    results: ProcessQueue[IndicatorResult] | None = None,
+) -> int:
     count = 0
     while (message := messages.get()) is not None:
         quote = loads(message)["data"]
@@ -22,8 +37,11 @@ def consume_quote_messages(messages: Queue[str | None], output_lock: Lock) -> in
         total_size = bid_size + ask_size
         imbalance = float("nan") if total_size == 0 else (bid_size - ask_size) / total_size
 
-        with output_lock:
-            print(f"[호가 불균형] {timestamp_ms} {imbalance:.6f}", flush=True)
+        if results is None:
+            with output_lock:
+                print(f"[호가 불균형] {timestamp_ms} {imbalance:.6f}", flush=True)
+        else:
+            results.put_nowait(IndicatorResult("quotes", timestamp_ms, bid_size, ask_size, imbalance))
         count += 1
     return count
 
@@ -75,37 +93,41 @@ def consume_trade_messages(
             next_end_ms += 1_000
 
 
-def consume_calculation_messages(calc_queue: ProcessQueue[tuple[str, str] | None]) -> None:
+def consume_calculation_messages(
+    calc_queue: ProcessQueue[tuple[str, str] | None],
+    results: ProcessQueue[IndicatorResult] | None = None,
+    dashboard_log: Path | None = None,
+) -> None:
     signal(SIGINT, SIG_IGN)
+    if dashboard_log is not None:
+        basicConfig(filename=dashboard_log, level=INFO, format="%(asctime)s %(levelname)s %(message)s")
+
     trade_messages = Queue[str | None]()
     quote_messages = Queue[str | None]()
     output_lock = Lock()
     queues = {"trades": trade_messages, "quotes": quote_messages}
     trade_seconds: deque[tuple[float, float]] = deque(maxlen=5)
 
-    def trade_imbalance() -> float:
-        if len(trade_seconds) < 5:
-            return float("nan")
-
+    def close_trade_second(end_ms: int, buy: float, sell: float) -> None:
+        trade_seconds.append((buy, sell))
         buy_total = sum(buy for buy, _ in trade_seconds)
         sell_total = sum(sell for _, sell in trade_seconds)
         total = buy_total + sell_total
-        if total == 0:
-            return float("nan")
+        imbalance = float("nan")
+        if len(trade_seconds) == 5 and total != 0:
+            imbalance = (buy_total - sell_total) / total
 
-        return (buy_total - sell_total) / total
-
-    def close_trade_second(end_ms: int, buy: float, sell: float) -> None:
-        trade_seconds.append((buy, sell))
-        imbalance = trade_imbalance()
-        with output_lock:
-            print(f"[체결 불균형] {end_ms} {imbalance:.6f}", flush=True)
+        if results is None:
+            with output_lock:
+                print(f"[체결 불균형] {end_ms} {imbalance:.6f}", flush=True)
+        else:
+            results.put_nowait(IndicatorResult("trades", end_ms, buy_total, sell_total, imbalance))
 
     with ThreadPoolExecutor(max_workers=2) as executor:
         trade_consumer = executor.submit(
             consume_trade_messages, trade_messages, close_trade_second
         )
-        quote_consumer = executor.submit(consume_quote_messages, quote_messages, output_lock)
+        quote_consumer = executor.submit(consume_quote_messages, quote_messages, output_lock, results)
         try:
             while (item := calc_queue.get()) is not None:
                 kind, message = item
@@ -117,4 +139,8 @@ def consume_calculation_messages(calc_queue: ProcessQueue[tuple[str, str] | None
         trade_count = trade_consumer.result()
         quote_count = quote_consumer.result()
 
-    print(f"계산 프로세스 수신 완료 (체결 {trade_count}건, 호가 {quote_count}건)", flush=True)
+    summary = f"계산 프로세스 수신 완료 (체결 {trade_count}건, 호가 {quote_count}건)"
+    if dashboard_log is None:
+        print(summary, flush=True)
+    else:
+        getLogger(__name__).info(summary)

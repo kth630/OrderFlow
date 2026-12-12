@@ -1,4 +1,5 @@
 /data/raw/
+/data/orderflow.log
 /.venv/
 __pycache__/
 
